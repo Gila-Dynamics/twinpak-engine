@@ -1,0 +1,22 @@
+# Twinpak's C-callable wrapper around tetanes-core (MIT OR Apache-2.0), linked into the engine by
+# engine/build.sh. The path points at the copy build.sh checks out and patches.
+[package]
+name = "twinpak-nes"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+tetanes-core = { path = "../.work/tetanes/tetanes-core" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

@@ -1,0 +1,124 @@
+diff --git a/snes/ppu.c b/snes/ppu.c
+index 1ca0ec5..f8a3ede 100644
+--- a/snes/ppu.c
++++ b/snes/ppu.c
+@@ -63,7 +63,6 @@ static const int spriteSizes[8][2] = {
+ 
+ // caches & luts to reduce cpu load
+ static uint32_t bright_lut[0x10];
+-static uint32_t bright_now;
+ static uint8_t color_clamp_lut[0x20 * 3];
+ static uint8_t *color_clamp_lut_i20 = &color_clamp_lut[0x20];
+ 
+@@ -109,7 +108,6 @@ void ppu_reset(Ppu* ppu) {
+       color_clamp_lut[i] = 0x1f;
+     }
+   }
+-  bright_now = bright_lut[0xf]; // default
+ 
+   memset(ppu->vram, 0, sizeof(ppu->vram));
+   ppu->vramPointer = 0;
+@@ -294,6 +292,7 @@ void ppu_runLine(Ppu* ppu, int line) {
+   memset(ppu->objPixelBuffer, 0, sizeof(ppu->objPixelBuffer));
+   if(!ppu->forcedBlank) ppu_evaluateSprites(ppu, line - 1);
+   // NOTE: if frameskipping, return here. (ppu_evaluateSprites() must run regardless)
++  if(ppu->skipRender) return;
+   // actual line
+   if(ppu->mode == 7) ppu_calculateMode7Starts(ppu, line);
+   layerCache[0] = layerCache[1] = layerCache[2] = layerCache[3] = -1;
+@@ -396,13 +395,13 @@ static void ppu_handlePixel(Ppu* ppu, int x, int y) {
+   }
+   uint32_t *dest = (uint32_t*)&ppu->pixelBuffer[((y - 1) + (ppu->evenFrame ? 0 : 239)) * 2048 + x * 8];
+ 
+-  dest[0] = ((((b2 << 3) | (b2 >> 2)) * bright_now) >> 16) << 0 |
+-            ((((g2 << 3) | (g2 >> 2)) * bright_now) >> 16) << 8 |
+-            ((((r2 << 3) | (r2 >> 2)) * bright_now) >> 16) << 16;
++  dest[0] = ((((b2 << 3) | (b2 >> 2)) * bright_lut[ppu->brightness]) >> 16) << 0 |
++            ((((g2 << 3) | (g2 >> 2)) * bright_lut[ppu->brightness]) >> 16) << 8 |
++            ((((r2 << 3) | (r2 >> 2)) * bright_lut[ppu->brightness]) >> 16) << 16;
+ 
+-  dest[1] = ((((b << 3) | (b >> 2)) * bright_now) >> 16) << 0 |
+-            ((((g << 3) | (g >> 2)) * bright_now) >> 16) << 8 |
+-            ((((r << 3) | (r >> 2)) * bright_now) >> 16) << 16;
++  dest[1] = ((((b << 3) | (b >> 2)) * bright_lut[ppu->brightness]) >> 16) << 0 |
++            ((((g << 3) | (g >> 2)) * bright_lut[ppu->brightness]) >> 16) << 8 |
++            ((((r << 3) | (r >> 2)) * bright_lut[ppu->brightness]) >> 16) << 16;
+ }
+ 
+ static int ppu_getPixel(Ppu* ppu, int x, int y, bool sub, int* r, int* g, int* b) {
+@@ -896,7 +895,6 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
+     case 0x00: {
+       // TODO: oam address reset when written on first line of vblank, (and when forced blank is disabled?)
+       ppu->brightness = val & 0xf;
+-      bright_now = bright_lut[ppu->brightness];
+       ppu->forcedBlank = val & 0x80;
+       break;
+     }
+diff --git a/snes/ppu.h b/snes/ppu.h
+index 072795b..7118b73 100644
+--- a/snes/ppu.h
++++ b/snes/ppu.h
+@@ -127,6 +127,8 @@ struct Ppu {
+   // pixel buffer (xbgr)
+   // times 2 for even and odd frame
+   uint8_t pixelBuffer[512 * 4 * 239 * 2];
++  // twinpak: when set, lines are not drawn (the picture is not needed this frame); not part of save states
++  bool skipRender;
+ };
+ 
+ Ppu* ppu_init(Snes* snes);
+diff --git a/snes/snes.c b/snes/snes.c
+index 7af76fe..abdbcef 100644
+--- a/snes/snes.c
++++ b/snes/snes.c
+@@ -24,9 +24,9 @@ static void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val);
+ static uint8_t snes_rread(Snes* snes, uint32_t adr); // wrapped by read, to set open bus
+ static int snes_getAccessTime(Snes* snes, uint32_t adr);
+ static void build_accesstime(Snes* snes, bool recalc);
++static int snes_getAccessTime(Snes* snes, uint32_t adr);
+ static void free_accesstime();
+ 
+-static uint8_t *access_time;
+ 
+ Snes* snes_init(void) {
+   Snes* snes = malloc(sizeof(Snes));
+@@ -541,19 +541,9 @@ static int snes_getAccessTime(Snes* snes, uint32_t adr) {
+   return (snes->fastMem && bank >= 0x80) ? 6 : 8; // depends on setting in banks 80+
+ }
+ 
+-static void build_accesstime(Snes* snes, bool recalc) {
+-  int start = (recalc) ? 0x800000 : 0; // recalc only updates "fastMem" area
+-  if (access_time == NULL) {
+-	access_time = (uint8_t *)malloc(0x1000000);
+-  }
+-  for (int i = start; i < 0x1000000; i++) {
+-    access_time[i] = snes_getAccessTime(snes, i);
+-  }
+-}
++static void build_accesstime(Snes* snes, bool recalc) { (void) snes; (void) recalc; }
+ 
+-static void free_accesstime() {
+-  free(access_time);
+-}
++static void free_accesstime() {}
+ 
+ uint8_t snes_read(Snes* snes, uint32_t adr) {
+   uint8_t val = snes_rread(snes, adr);
+@@ -569,7 +559,7 @@ void snes_cpuIdle(void* mem, bool waiting) {
+ 
+ uint8_t snes_cpuRead(void* mem, uint32_t adr) {
+   Snes* snes = (Snes*) mem;
+-  const int cycles = access_time[adr] - 4;
++  const int cycles = snes_getAccessTime(snes, adr) - 4;
+   dma_handleDma(snes->dma, cycles + 4);
+   snes_runCycles(snes, cycles);
+   uint8_t rv = snes_read(snes, adr);
+@@ -579,7 +569,7 @@ uint8_t snes_cpuRead(void* mem, uint32_t adr) {
+ 
+ void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
+   Snes* snes = (Snes*) mem;
+-  const int cycles = access_time[adr];
++  const int cycles = snes_getAccessTime(snes, adr);
+   dma_handleDma(snes->dma, cycles);
+   snes_runCycles(snes, cycles);
+   snes_write(snes, adr, val);
