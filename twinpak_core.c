@@ -6,7 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <mgba/core/blip_buf.h>
+#include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
 #include <mgba/core/cheats.h>
 #include <mgba/core/config.h>
 #include <mgba/core/core.h>
@@ -28,6 +29,28 @@ static struct Slot* slot(int i) { return (i >= 0 && i < SLOTS) ? &slots[i] : NUL
 void tp_drop_blob(struct Slot* s) {
 	if (s->blob && s->blobOwned) free(s->blob);
 	s->blob = NULL; s->blobSize = 0; s->blobOwned = false;
+}
+
+/* mGBA makes sound at the game's own rate; this turns it into AUDIO_RATE for the app. */
+struct Mix { bool on; double rate; struct mAudioBuffer out; struct mAudioResampler resampler; };
+static struct Mix mix[SLOTS];
+
+static void mixStop(int i) {
+	if (!mix[i].on) return;
+	mAudioResamplerDeinit(&mix[i].resampler);
+	mAudioBufferDeinit(&mix[i].out);
+	mix[i].on = false;
+}
+
+static void mixStart(int i, struct mCore* core) {
+	mixStop(i);
+	struct Mix* m = &mix[i];
+	m->rate = core->audioSampleRate(core);
+	mAudioBufferInit(&m->out, AUDIO_CAP, 2);
+	mAudioResamplerInit(&m->resampler, mINTERPOLATOR_SINC);
+	mAudioResamplerSetSource(&m->resampler, core->getAudioBuffer(core), m->rate, true);
+	mAudioResamplerSetDestination(&m->resampler, &m->out, AUDIO_RATE);
+	m->on = true;
 }
 
 EMSCRIPTEN_KEEPALIVE void tp_unload(int i) {
@@ -89,8 +112,8 @@ EMSCRIPTEN_KEEPALIVE int tp_load(int i, const uint8_t* rom, size_t size, int sys
 
 	s->video = malloc(MAX_W * MAX_H * sizeof(uint32_t));
 	s->audio = malloc(AUDIO_CAP * 2 * sizeof(int16_t));
-	core->setVideoBuffer(core, (color_t*) s->video, MAX_W);
-	core->setAudioBufferSize(core, 1024);
+	core->setVideoBuffer(core, (mColor*) s->video, MAX_W);
+	core->setAudioBufferSize(core, 4096);
 
 	if (!core->loadROM(core, vf)) {
 		vf->close(vf);
@@ -101,11 +124,10 @@ EMSCRIPTEN_KEEPALIVE int tp_load(int i, const uint8_t* rom, size_t size, int sys
 		return -1;
 	}
 	s->core = core;
-	core->desiredVideoDimensions(core, &s->width, &s->height);
-	blip_set_rates(core->getAudioChannel(core, 0), core->frequency(core), AUDIO_RATE);
-	blip_set_rates(core->getAudioChannel(core, 1), core->frequency(core), AUDIO_RATE);
+	core->currentVideoSize(core, &s->width, &s->height);
 	core->reset(core);
-	core->desiredVideoDimensions(core, &s->width, &s->height);
+	mixStart(i, core);
+	core->currentVideoSize(core, &s->width, &s->height);
 	return core->platform(core) == mPLATFORM_GBA ? 0 : 1;
 }
 
@@ -126,7 +148,7 @@ EMSCRIPTEN_KEEPALIVE void tp_run_frame(int i) {
 	if (s && s->other) { s->other->runFrame(s); return; }
 	if (!s || !s->core) return;
 	s->core->runFrame(s->core);
-	s->core->desiredVideoDimensions(s->core, &s->width, &s->height);
+	s->core->currentVideoSize(s->core, &s->width, &s->height);
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t* tp_video(int i) { struct Slot* s = slot(i); return s ? s->video : NULL; }
@@ -142,13 +164,13 @@ EMSCRIPTEN_KEEPALIVE int tp_audio_read(int i, int discard) {
 	struct Slot* s = slot(i);
 	if (s && s->other) { return s->other->audioRead(s, discard); }
 	if (!s || !s->core) return 0;
-	struct blip_t* l = s->core->getAudioChannel(s->core, 0);
-	struct blip_t* r = s->core->getAudioChannel(s->core, 1);
-	int n = blip_samples_avail(l);
-	if (n > AUDIO_CAP) n = AUDIO_CAP;
-	if (n <= 0) return 0;
-	blip_read_samples(l, s->audio, n, 1);
-	blip_read_samples(r, s->audio + 1, n, 1);
+	struct Mix* m = &mix[i];
+	if (!m->on) return 0;
+	/* A game can change the rate it makes sound at while it runs. */
+	double rate = s->core->audioSampleRate(s->core);
+	if (rate != m->rate) { m->rate = rate; mAudioResamplerSetSource(&m->resampler, s->core->getAudioBuffer(s->core), rate, true); }
+	mAudioResamplerProcess(&m->resampler);
+	int n = (int) mAudioBufferRead(&m->out, s->audio, AUDIO_CAP);
 	return discard ? 0 : n;
 }
 

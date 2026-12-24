@@ -122,3 +122,387 @@ index 7af76fe..abdbcef 100644
    dma_handleDma(snes->dma, cycles);
    snes_runCycles(snes, cycles);
    snes_write(snes, adr, val);
+diff --git a/snes/apu.c b/snes/apu.c
+new file mode 100644
+index 0000000..014e783
+--- /dev/null
++++ b/snes/apu.c
+@@ -0,0 +1,378 @@
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++#include "apu.h"
++#include "snes.h"
++#include "spc.h"
++#include "dsp.h"
++#include "statehandler.h"
++
++// ---------------------------------------------------------------------------
++// Boot-time upload, emulated at the protocol level.
++//
++// The console's sound unit starts up in a small built-in loader. No part of that
++// loader is included here. This is an independent implementation, in C, of the
++// publicly documented transfer protocol between the two processors:
++//   https://snes.nesdev.org/wiki/Booting_the_SPC700
++//   https://problemkaputt.de/fullsnes.htm (uploader protocol, entry state)
++//   https://wiki.superfamicom.org/transferring-data-from-rom-to-the-snes-apu
++//
++// While the loader window (0xffc0-0xffff) is enabled and the sound cpu's pc is
++// in it, the pc is only a label for the state the protocol is in; no opcodes
++// are fetched. The first two labels are the documented addresses programs jump
++// to, the others are arbitrary. Everything else the protocol needs is held where
++// a program can see it: the target address in ram 0/1, the expected counter in y,
++// the value in transit in a. All of that was already part of a save state.
++//
++// Every state does at most one kind of port access and then returns, so that the
++// main cpu can run in between (it may write a port pair as one 16-bit write, in
++// which case the counter arrives slightly before the data).
++enum {
++  BOOT_WINDOW   = 0xffc0,
++  BOOT_RESTART  = 0xffc0, // set up stack, clear zero page, then announce
++  BOOT_ANNOUNCE = 0xffc9, // announce readiness only
++  BOOT_CLEAR    = 0xfff0, // clearing zero page, x = bytes left
++  BOOT_READY,             // second half of the announcement
++  BOOT_KICK,              // wait for the start code
++  BOOT_ADDRESS,           // fetch the address
++  BOOT_COMMAND,           // fetch and acknowledge the command
++  BOOT_BLOCK,             // get ready to receive a block
++  BOOT_START,             // start the program
++  BOOT_FIRST,             // wait for counter 0
++  BOOT_NEXT,              // wait for the expected counter, or a new command
++  BOOT_DATA,              // fetch the data byte
++  BOOT_ACK,               // acknowledge it
++  BOOT_STORE              // store it
++};
++
++static const double apuCyclesPerMaster = (32040 * 32) / (1364 * 262 * 60.0);
++static const double apuCyclesPerMasterPal = (32040 * 32) / (1364 * 312 * 50.0);
++
++static void apu_cycle(Apu* apu);
++
++Apu* apu_init(Snes* snes) {
++  Apu* apu = malloc(sizeof(Apu));
++  apu->snes = snes;
++  apu->spc = spc_init(apu, apu_spcRead, apu_spcWrite, apu_spcIdle);
++  apu->dsp = dsp_init(apu);
++  return apu;
++}
++
++void apu_free(Apu* apu) {
++  spc_free(apu->spc);
++  dsp_free(apu->dsp);
++  free(apu);
++}
++
++void apu_reset(Apu* apu) {
++  // TODO: hard reset for apu
++  spc_reset(apu->spc, true);
++  dsp_reset(apu->dsp);
++  memset(apu->ram, 0, sizeof(apu->ram));
++  apu->dspAdr = 0;
++  apu->romReadable = true;
++  apu->cycles = 0;
++  memset(apu->inPorts, 0, sizeof(apu->inPorts));
++  memset(apu->outPorts, 0, sizeof(apu->outPorts));
++  for(int i = 0; i < 3; i++) {
++    apu->timer[i].cycles = 0;
++    apu->timer[i].divider = 0;
++    apu->timer[i].target = 0;
++    apu->timer[i].counter = 0;
++    apu->timer[i].enabled = false;
++  }
++}
++
++void apu_handleState(Apu* apu, StateHandler* sh) {
++  sh_handleBools(sh, &apu->romReadable, NULL);
++  sh_handleBytes(sh,
++    &apu->dspAdr, &apu->inPorts[0], &apu->inPorts[1], &apu->inPorts[2], &apu->inPorts[3], &apu->inPorts[4],
++    &apu->inPorts[5], &apu->outPorts[0], &apu->outPorts[1], &apu->outPorts[2], &apu->outPorts[3], NULL
++  );
++  sh_handleLongLongs(sh, &apu->cycles, NULL);
++  for(int i = 0; i < 3; i++) {
++    sh_handleBools(sh, &apu->timer[i].enabled, NULL);
++    sh_handleBytes(sh, &apu->timer[i].cycles, &apu->timer[i].divider, &apu->timer[i].target, &apu->timer[i].counter, NULL);
++  }
++  sh_handleByteArray(sh, apu->ram, 0x10000);
++  // components
++  spc_handleState(apu->spc, sh);
++  dsp_handleState(apu->dsp, sh);
++}
++
++static void boot_idle(Apu* apu, int cycles) {
++  for(int i = 0; i < cycles; i++) apu_cycle(apu);
++}
++
++static void boot_step(Apu* apu) {
++  Spc* spc = apu->spc;
++  switch(spc->pc) {
++    case BOOT_RESTART: {
++      boot_idle(apu, 6);
++      spc->sp = 0xef;
++      spc->x = 0xf0;
++      spc->pc = BOOT_CLEAR;
++      break;
++    }
++    case BOOT_CLEAR: {
++      boot_idle(apu, 9);
++      spc->x--;
++      apu_spcWrite(apu, spc->x, 0);
++      if(spc->x == 0) spc->pc = BOOT_ANNOUNCE;
++      break;
++    }
++    case BOOT_ANNOUNCE:
++    default: { // not a documented entry point: offer a new transfer
++      boot_idle(apu, 4);
++      apu_spcWrite(apu, 0xf4, 0xaa);
++      spc->pc = BOOT_READY;
++      break;
++    }
++    case BOOT_READY: {
++      boot_idle(apu, 4);
++      apu_spcWrite(apu, 0xf5, 0xbb);
++      spc->pc = BOOT_KICK;
++      break;
++    }
++    case BOOT_KICK: {
++      boot_idle(apu, 5);
++      if(apu_spcRead(apu, 0xf4) == 0xcc) {
++        spc->c = true;
++        spc->pc = BOOT_ADDRESS;
++      }
++      break;
++    }
++    case BOOT_ADDRESS: {
++      boot_idle(apu, 6);
++      uint8_t low = apu_spcRead(apu, 0xf6);
++      uint8_t high = apu_spcRead(apu, 0xf7);
++      apu_spcWrite(apu, 0x00, low);
++      apu_spcWrite(apu, 0x01, high);
++      spc->pc = BOOT_COMMAND;
++      break;
++    }
++    case BOOT_COMMAND: {
++      boot_idle(apu, 9);
++      uint8_t kick = apu_spcRead(apu, 0xf4);
++      uint8_t command = apu_spcRead(apu, 0xf5);
++      boot_idle(apu, 4);
++      apu_spcWrite(apu, 0xf4, kick);
++      spc->y = 0;
++      spc->pc = command != 0 ? BOOT_BLOCK : BOOT_START;
++      break;
++    }
++    case BOOT_BLOCK: {
++      boot_idle(apu, 8);
++      spc->pc = BOOT_FIRST;
++      break;
++    }
++    case BOOT_START: {
++      // the documented register contents; stack pointer and other flags are left alone
++      boot_idle(apu, 12);
++      spc->a = 0;
++      spc->x = 0;
++      spc->n = false;
++      spc->z = true;
++      spc->pc = apu->ram[0] | (apu->ram[1] << 8);
++      break;
++    }
++    case BOOT_FIRST: {
++      boot_idle(apu, 4);
++      if(apu_spcRead(apu, 0xf4) == 0) spc->pc = BOOT_DATA;
++      break;
++    }
++    case BOOT_NEXT: {
++      boot_idle(apu, 5);
++      // how far the main cpu is ahead of the expected counter: 1 to 128 ends the
++      // block, anything more means it is still behind (showing the previous byte)
++      uint8_t counter = apu_spcRead(apu, 0xf4);
++      uint8_t ahead = counter - spc->y;
++      if(ahead == 0) {
++        spc->pc = BOOT_DATA;
++      } else if(ahead <= 0x80) {
++        spc->c = counter < spc->y;
++        spc->pc = BOOT_ADDRESS;
++      }
++      break;
++    }
++    case BOOT_DATA: {
++      boot_idle(apu, 4);
++      spc->a = apu_spcRead(apu, 0xf5);
++      spc->pc = BOOT_ACK;
++      break;
++    }
++    case BOOT_ACK: {
++      boot_idle(apu, 4);
++      apu_spcWrite(apu, 0xf4, spc->y);
++      spc->pc = BOOT_STORE;
++      break;
++    }
++    case BOOT_STORE: {
++      boot_idle(apu, 8);
++      uint16_t target = apu->ram[0] | (apu->ram[1] << 8);
++      apu_spcWrite(apu, target + spc->y, spc->a);
++      spc->y++;
++      if(spc->y == 0) apu->ram[1]++; // the counter wrapped: next 256 bytes
++      spc->pc = BOOT_NEXT;
++      break;
++    }
++  }
++}
++
++static void apu_step(Apu* apu) {
++  Spc* spc = apu->spc;
++  if(spc->resetWanted) {
++    spc_runOpcode(spc);
++    if(apu->romReadable) spc->pc = BOOT_RESTART;
++    return;
++  }
++  // step is 0 only between two opcodes
++  if(apu->romReadable && spc->pc >= BOOT_WINDOW && spc->step == 0 && !spc->stopped) {
++    boot_step(apu);
++    return;
++  }
++  spc_runOpcode(spc);
++}
++
++void apu_runCycles(Apu* apu) {
++  uint64_t sync_to = (uint64_t)apu->snes->cycles * (apu->snes->palTiming ? apuCyclesPerMasterPal : apuCyclesPerMaster);
++
++  while (apu->cycles < sync_to) {
++    apu_step(apu);
++  }
++}
++
++static void apu_cycle(Apu* apu) {
++  if((apu->cycles & 0x1f) == 0) {
++    // every 32 cycles
++    dsp_cycle(apu->dsp);
++  }
++
++  // handle timers
++  for(int i = 0; i < 3; i++) {
++    if(apu->timer[i].cycles == 0) {
++      apu->timer[i].cycles = i == 2 ? 16 : 128;
++      if(apu->timer[i].enabled) {
++        apu->timer[i].divider++;
++        if(apu->timer[i].divider == apu->timer[i].target) {
++          apu->timer[i].divider = 0;
++          apu->timer[i].counter++;
++          apu->timer[i].counter &= 0xf;
++        }
++      }
++    }
++    apu->timer[i].cycles--;
++  }
++
++  apu->cycles++;
++}
++
++uint8_t apu_read(Apu* apu, uint16_t adr) {
++  switch(adr) {
++    case 0xf0:
++    case 0xf1:
++    case 0xfa:
++    case 0xfb:
++    case 0xfc: {
++      return 0;
++    }
++    case 0xf2: {
++      return apu->dspAdr;
++    }
++    case 0xf3: {
++      return dsp_read(apu->dsp, apu->dspAdr & 0x7f);
++    }
++    case 0xf4:
++    case 0xf5:
++    case 0xf6:
++    case 0xf7:
++    case 0xf8:
++    case 0xf9: {
++      return apu->inPorts[adr - 0xf4];
++    }
++    case 0xfd:
++    case 0xfe:
++    case 0xff: {
++      uint8_t ret = apu->timer[adr - 0xfd].counter;
++      apu->timer[adr - 0xfd].counter = 0;
++      return ret;
++    }
++  }
++  // the loader window has no contents here (see top of file): it reads as ram
++  return apu->ram[adr];
++}
++
++void apu_write(Apu* apu, uint16_t adr, uint8_t val) {
++  switch(adr) {
++    case 0xf0: {
++      break; // test register
++    }
++    case 0xf1: {
++      for(int i = 0; i < 3; i++) {
++        if(!apu->timer[i].enabled && (val & (1 << i))) {
++          apu->timer[i].divider = 0;
++          apu->timer[i].counter = 0;
++        }
++        apu->timer[i].enabled = val & (1 << i);
++      }
++      if(val & 0x10) {
++        apu->inPorts[0] = 0;
++        apu->inPorts[1] = 0;
++      }
++      if(val & 0x20) {
++        apu->inPorts[2] = 0;
++        apu->inPorts[3] = 0;
++      }
++      apu->romReadable = val & 0x80;
++      break;
++    }
++    case 0xf2: {
++      apu->dspAdr = val;
++      break;
++    }
++    case 0xf3: {
++      if(apu->dspAdr < 0x80) dsp_write(apu->dsp, apu->dspAdr, val);
++      break;
++    }
++    case 0xf4:
++    case 0xf5:
++    case 0xf6:
++    case 0xf7: {
++      apu->outPorts[adr - 0xf4] = val;
++      break;
++    }
++    case 0xf8:
++    case 0xf9: {
++      apu->inPorts[adr - 0xf4] = val;
++      break;
++    }
++    case 0xfa:
++    case 0xfb:
++    case 0xfc: {
++      apu->timer[adr - 0xfa].target = val;
++      break;
++    }
++  }
++  apu->ram[adr] = val;
++}
++
++uint8_t apu_spcRead(void* mem, uint16_t adr) {
++  Apu* apu = (Apu*) mem;
++  apu_cycle(apu);
++  return apu_read(apu, adr);
++}
++
++void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
++  Apu* apu = (Apu*) mem;
++  apu_cycle(apu);
++  apu_write(apu, adr, val);
++}
++
++void apu_spcIdle(void* mem, bool waiting) {
++  Apu* apu = (Apu*) mem;
++  apu_cycle(apu);
++}
